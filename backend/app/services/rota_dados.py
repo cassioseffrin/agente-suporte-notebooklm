@@ -1,7 +1,7 @@
 """
 Roteamento por LLM (tool calling) entre RAG e API de dados do Vimbo.
 
-Usado quando o widget envia o token do usuário logado (header X-User-Token):
+Usado quando o widget envia o token do usuário logado (campo userToken do corpo):
   - 'rag'   -> dúvida de uso do sistema: segue o fluxo normal (NotebookLM).
   - 'dados' -> pedido que precisa de dados reais da empresa: consulta a API de dados
                do Vimbo repassando o token do usuário como Bearer.
@@ -18,6 +18,8 @@ from typing import Optional, Dict, Any, List
 
 import httpx
 from openai import AsyncOpenAI
+
+from ..core import config  # noqa: F401  (carrega o .env antes de ler os.environ abaixo)
 
 ROTEADOR_LLM_API_BASE = os.environ.get("ROTEADOR_LLM_API_BASE", os.environ.get("LITELLM_API_BASE", "https://apiai.arpasistemas.com.br/v1"))
 ROTEADOR_LLM_API_KEY  = os.environ.get("ROTEADOR_LLM_API_KEY", "")

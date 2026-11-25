@@ -1,13 +1,3 @@
-dibem.educ@gmail.com
-Senha: 1276@90Zpt
-
-suporte@vimbo.com.br
-Vmb!@2026
-
-
-arpa.drive@gmail.com 
-90Zpt89dt7
-
 # atualizar a biblioteca notebooklm-py para a versão 0.8.2
 
 cd /home/arpa/agente-suporte-notebooklm

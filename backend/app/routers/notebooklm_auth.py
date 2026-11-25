@@ -1,0 +1,443 @@
+"""Autenticação/perfis do NotebookLM (storage_state.json por profile)."""
+
+import asyncio
+import importlib.util
+import json
+import os
+import re
+import shutil
+import sys
+from datetime import datetime
+from pathlib import Path
+
+from fastapi import APIRouter, File, HTTPException, UploadFile
+
+from ..core.config import BACKEND_DIR
+from ..core.security import require_api_key
+from ..repositories import agents as agents_repo
+from ..schemas import RenameProfileRequest
+from ..services.notebooklm import get_notebooklm_cmd
+
+router = APIRouter()
+
+
+@router.get("/refreshAuth", dependencies=[require_api_key])
+async def refresh_auth():
+    """
+    Renova a autenticação do NotebookLM via auth_manager.
+    Lê as variáveis MAC_HOST e MAC_USER do ambiente.
+    """
+
+    auth_manager_path = BACKEND_DIR / "auth_manager.py"
+    spec = importlib.util.spec_from_file_location("auth_manager", auth_manager_path)
+    auth_module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(auth_module)
+
+    mac_host = os.environ.get("MAC_HOST")
+    mac_user = os.environ.get("MAC_USER")
+
+    try:
+        loop = asyncio.get_event_loop()
+        result = await loop.run_in_executor(
+            None,
+            lambda: auth_module.check_and_renew(mac_host=mac_host, mac_user=mac_user)
+        )
+        return {"status": "ok", "renewed": result}
+    except SystemExit:
+        raise HTTPException(status_code=500, detail="Renovação de autenticação falhou. Intervenção manual necessária.")
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Erro ao renovar autenticação: {e}")
+
+
+@router.post("/uploadAuthState", dependencies=[require_api_key])
+async def upload_auth_state(
+    file: UploadFile = File(...),
+    profile: str = "default",
+):
+    """
+    Recebe o storage_state.json do NotebookLM via upload e salva no servidor.
+    Salva no diretório do profile especificado (~/.notebooklm/profiles/<profile>/).
+    Após salvar, valida executando 'notebooklm -p <profile> list'.
+    """
+
+
+    # Sanitizar nome do profile
+    profile = profile.strip() or "default"
+
+    # --- 1. Ler conteúdo ---
+    content = await file.read()
+    if len(content) == 0:
+        raise HTTPException(status_code=400, detail="Arquivo vazio.")
+
+    # --- 2. Validar JSON e estrutura mínima ---
+    try:
+        data = json.loads(content)
+    except json.JSONDecodeError as e:
+        raise HTTPException(status_code=400, detail=f"Arquivo JSON inválido: {e}")
+
+    if not isinstance(data, dict) or "cookies" not in data:
+        raise HTTPException(
+            status_code=400,
+            detail="Estrutura inválida: o arquivo deve conter a chave 'cookies'. "
+                   "Certifique-se de que é o ~/.notebooklm/storage_state.json correto."
+        )
+
+    cookies_count = len(data.get("cookies", []))
+
+    # --- 3. Salvar no diretório do profile (com backup do anterior) ---
+    profile_dir = Path.home() / ".notebooklm" / "profiles" / profile
+    profile_dir.mkdir(parents=True, exist_ok=True)
+    session_file = profile_dir / "storage_state.json"
+
+    if session_file.exists():
+        backup = session_file.with_suffix(".json.bak")
+        shutil.copy2(session_file, backup)
+        print(f"[uploadAuthState] backup salvo em {backup}")
+
+    session_file.write_bytes(content)
+    print(f"[uploadAuthState] profile={profile} storage_state.json atualizado ({len(content)} bytes, {cookies_count} cookies)")
+
+    # --- 4. Validar executando notebooklm -p <profile> list ---
+    valid = False
+    try:
+        cmd = get_notebooklm_cmd(profile, "list")
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=30)
+        valid = proc.returncode == 0
+        stderr_txt = stderr.decode().strip()
+        stdout_txt = stdout.decode().strip()
+        err_msg = stderr_txt or stdout_txt
+        if not valid:
+            print(f"[uploadAuthState] validação falhou (profile={profile}): {err_msg[:300]}")
+        else:
+            print(f"[uploadAuthState] sessão validada com sucesso (profile={profile}).")
+    except asyncio.TimeoutError:
+        print(f"[uploadAuthState] timeout na validação (profile={profile})")
+    except Exception as e:
+        print(f"[uploadAuthState] erro na validação (profile={profile}): {e}")
+
+    return {
+        "status": "ok",
+        "profile": profile,
+        "saved": True,
+        "valid": valid,
+        "bytes": len(content),
+        "cookies_count": cookies_count,
+        "message": (
+            f"✅ Autenticação renovada e validada com sucesso! (profile: {profile})"
+            if valid else
+            f"⚠️ Arquivo salvo, mas a validação falhou. O token pode estar expirado - tente gerar um novo no Mac. (profile: {profile})"
+        ),
+    }
+
+
+@router.get("/authStatus")
+async def auth_status(profile: str = "default"):
+    """
+    Verifica o status do storage_state.json do NotebookLM no servidor para um profile específico.
+    Retorna se o arquivo existe, quantos cookies tem, quais expiram e quando.
+    """
+
+    profile = profile.strip() or "default"
+
+    # Tentar profile-based path primeiro, fallback para legacy path
+    profile_file = Path.home() / ".notebooklm" / "profiles" / profile / "storage_state.json"
+    legacy_file = Path.home() / ".notebooklm" / "storage_state.json"
+
+    if profile_file.exists():
+        session_file = profile_file
+    elif profile == "default" and legacy_file.exists():
+        session_file = legacy_file
+    else:
+        return {
+            "profile": profile,
+            "exists": False,
+            "valid": False,
+            "cookies_count": 0,
+            "expires_at": None,
+            "file_age_hours": None,
+            "message": f"Arquivo storage_state.json não encontrado para o profile '{profile}'.",
+        }
+
+    try:
+        raw = session_file.read_bytes()
+        data = json.loads(raw)
+        cookies = data.get("cookies", [])
+        cookies_count = len(cookies)
+
+        # Encontrar a data de expiração mais próxima entre todos os cookies
+        now_ts = datetime.utcnow().timestamp()
+        expires_timestamps = []
+        for c in cookies:
+            exp = c.get("expires")
+            if exp and isinstance(exp, (int, float)) and exp > 0:
+                expires_timestamps.append(exp)
+
+        if expires_timestamps:
+            nearest_expiry_ts = min(expires_timestamps)
+            nearest_expiry = datetime.utcfromtimestamp(nearest_expiry_ts)
+            is_expired = nearest_expiry_ts < now_ts
+            expires_at_iso = nearest_expiry.isoformat() + "Z"
+        else:
+            is_expired = False
+            expires_at_iso = None
+
+        # Idade do arquivo em horas
+        file_mtime = session_file.stat().st_mtime
+        file_age_hours = round((now_ts - file_mtime) / 3600, 1)
+
+        # Validar executando notebooklm -p <profile> list (rápido, timeout curto)
+        valid_session = False
+        try:
+            cmd = get_notebooklm_cmd(profile, "list")
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            _, _ = await asyncio.wait_for(proc.communicate(), timeout=20)
+            valid_session = proc.returncode == 0
+        except (asyncio.TimeoutError, FileNotFoundError):
+            valid_session = not is_expired  # fallback: inferir pelo cookie
+
+        if valid_session:
+            message = "✅ Sessão ativa e válida."
+        elif is_expired:
+            message = "⚠️ Token expirado. Renove a autenticação."
+        else:
+            message = "⚠️ Sessão pode estar inválida. Recomenda-se renovar."
+
+        return {
+            "profile": profile,
+            "exists": True,
+            "valid": valid_session,
+            "cookies_count": cookies_count,
+            "expires_at": expires_at_iso,
+            "file_age_hours": file_age_hours,
+            "message": message,
+        }
+    except Exception as e:
+        return {
+            "profile": profile,
+            "exists": True,
+            "valid": False,
+            "cookies_count": 0,
+            "expires_at": None,
+            "file_age_hours": None,
+            "message": f"Erro ao verificar o arquivo: {e}",
+        }
+
+
+@router.get("/authStatus/all")
+async def auth_status_all():
+    """
+    Retorna o status de autenticação de TODOS os profiles distintos usados pelos agentes.
+    Inclui quais agentes estão associados a cada profile.
+    """
+
+    # 1. Buscar todos os profiles distintos do banco
+    profiles_map: dict[str, list[dict]] = {}
+    try:
+        for row in agents_repo.list_active_agents_with_profile():
+            p = row["profile"]
+            if p not in profiles_map:
+                profiles_map[p] = []
+            profiles_map[p].append({
+                "id": row["id"],
+                "name": row["name"],
+                "title": row["title"],
+            })
+    except Exception as e:
+        print(f"[authStatus/all] Erro ao buscar profiles: {e}")
+        raise HTTPException(status_code=500, detail=f"Erro ao buscar profiles: {e}")
+
+    if not profiles_map:
+        profiles_map["default"] = []
+
+    # 1.5. Buscar também os profiles que existem no disco (possuem storage_state.json) mas sem agentes
+    profiles_dir = Path.home() / ".notebooklm" / "profiles"
+    if profiles_dir.exists() and profiles_dir.is_dir():
+        for p_dir in profiles_dir.iterdir():
+            if p_dir.is_dir() and (p_dir / "storage_state.json").exists():
+                p_name = p_dir.name
+                if p_name not in profiles_map:
+                    profiles_map[p_name] = []
+
+    # 2. Para cada profile, verificar o status do storage_state.json
+    results = []
+    for profile_name, agents_list in sorted(profiles_map.items()):
+        profile_file = Path.home() / ".notebooklm" / "profiles" / profile_name / "storage_state.json"
+        legacy_file = Path.home() / ".notebooklm" / "storage_state.json"
+
+        if profile_file.exists():
+            session_file = profile_file
+        elif profile_name == "default" and legacy_file.exists():
+            session_file = legacy_file
+        else:
+            results.append({
+                "profile": profile_name,
+                "agents": agents_list,
+                "exists": False,
+                "valid": False,
+                "cookies_count": 0,
+                "expires_at": None,
+                "file_age_hours": None,
+                "message": f"Sem autenticação configurada.",
+            })
+            continue
+
+        try:
+            raw = session_file.read_bytes()
+            data = json.loads(raw)
+            cookies = data.get("cookies", [])
+            cookies_count = len(cookies)
+
+            now_ts = datetime.utcnow().timestamp()
+            expires_timestamps = []
+            for c in cookies:
+                exp = c.get("expires")
+                if exp and isinstance(exp, (int, float)) and exp > 0:
+                    expires_timestamps.append(exp)
+
+            if expires_timestamps:
+                nearest_expiry_ts = min(expires_timestamps)
+                nearest_expiry = datetime.utcfromtimestamp(nearest_expiry_ts)
+                is_expired = nearest_expiry_ts < now_ts
+                expires_at_iso = nearest_expiry.isoformat() + "Z"
+            else:
+                is_expired = False
+                expires_at_iso = None
+
+            file_mtime = session_file.stat().st_mtime
+            file_age_hours = round((now_ts - file_mtime) / 3600, 1)
+
+            # Quick validation — skip for speed, infer from cookie expiry
+            valid_session = not is_expired
+
+            if valid_session:
+                message = "✅ Sessão ativa e válida."
+            elif is_expired:
+                message = "⚠️ Token expirado. Renove a autenticação."
+            else:
+                message = "⚠️ Sessão pode estar inválida."
+
+            results.append({
+                "profile": profile_name,
+                "agents": agents_list,
+                "exists": True,
+                "valid": valid_session,
+                "cookies_count": cookies_count,
+                "expires_at": expires_at_iso,
+                "file_age_hours": file_age_hours,
+                "message": message,
+            })
+        except Exception as e:
+            results.append({
+                "profile": profile_name,
+                "agents": agents_list,
+                "exists": True,
+                "valid": False,
+                "cookies_count": 0,
+                "expires_at": None,
+                "file_age_hours": None,
+                "message": f"Erro: {e}",
+            })
+
+    return {"profiles": results}
+
+
+@router.get("/notebooklm-version")
+async def get_notebooklm_version():
+    """
+    Retorna a versão do NotebookLM CLI instalada no servidor.
+    Executa 'notebooklm --version'.
+    """
+    try:
+        env = os.environ.copy()
+        venv_bin = os.path.dirname(sys.executable)
+        env["PATH"] = f"{venv_bin}{os.pathsep}{env.get('PATH', '')}"
+
+        proc = await asyncio.create_subprocess_exec(
+            "notebooklm", "--version",
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            env=env,
+        )
+        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=5.0)
+        if proc.returncode == 0:
+            version_str = stdout.decode().strip()
+            return {"version": version_str}
+        else:
+            err_msg = stderr.decode().strip()
+            print(f"[get_notebooklm_version] Erro ao obter versão ({proc.returncode}): {err_msg}")
+            return {"version": "Desconhecido", "error": f"Erro {proc.returncode}: {err_msg}"}
+    except Exception as e:
+        print(f"[get_notebooklm_version] Exceção ao obter versão: {e}")
+        return {"version": "Desconhecido", "error": str(e)}
+
+
+@router.post("/renameProfile", dependencies=[require_api_key])
+async def rename_profile(request: RenameProfileRequest):
+    """
+    Renomeia um profile de autenticação:
+    1. Atualiza todos os agentes que usam o old_profile no banco de dados para new_profile.
+    2. Se existir uma pasta de sessão on-disk (~/.notebooklm/profiles/old_profile),
+       renomeia a pasta para new_profile.
+    """
+    
+    old_p = re.sub(r'[^a-z0-9-_]', '', request.old_profile.strip().lower())
+    new_p = re.sub(r'[^a-z0-9-_]', '', request.new_profile.strip().lower())
+    
+    if not old_p or not new_p:
+        raise HTTPException(status_code=400, detail="Nomes de profile inválidos.")
+        
+    if old_p == new_p:
+        return {"status": "ok", "message": "Nomes iguais, nenhuma alteração necessária."}
+        
+    disk_renamed = False
+    old_dir = Path.home() / ".notebooklm" / "profiles" / old_p
+    new_dir = Path.home() / ".notebooklm" / "profiles" / new_p
+    
+    legacy_file = Path.home() / ".notebooklm" / "storage_state.json"
+    if old_p == "default" and not old_dir.exists() and legacy_file.exists():
+        try:
+            new_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(legacy_file, new_dir / "storage_state.json")
+            disk_renamed = True
+            print(f"[renameProfile] Sessão legado copiada de default para {new_p}")
+        except Exception as e:
+            print(f"[renameProfile] Erro ao migrar arquivo legado: {e}")
+            
+    if old_dir.exists() and old_dir.is_dir():
+        try:
+            if new_dir.exists():
+                for item in old_dir.iterdir():
+                    shutil.move(str(item), str(new_dir / item.name))
+                old_dir.rmdir()
+            else:
+                shutil.move(str(old_dir), str(new_dir))
+            disk_renamed = True
+            print(f"[renameProfile] Pasta renomeada de {old_p} para {new_p}")
+        except Exception as e:
+            print(f"[renameProfile] Erro ao renomear pasta: {e}")
+            raise HTTPException(status_code=500, detail=f"Erro ao renomear arquivos no disco: {e}")
+            
+    try:
+        db_updated = agents_repo.rename_profile(old_p, new_p)
+        print(f"[renameProfile] {db_updated} agentes atualizados de {old_p} para {new_p}")
+    except Exception as e:
+        print(f"[renameProfile] Erro no banco de dados: {e}")
+        raise HTTPException(status_code=500, detail=f"Erro no banco de dados: {e}")
+            
+    return {
+        "status": "ok",
+        "old_profile": old_p,
+        "new_profile": new_p,
+        "disk_renamed": disk_renamed,
+        "agents_updated": db_updated,
+        "message": f"Profile renomeado com sucesso! {db_updated} agente(s) e arquivos de sessão atualizados."
+    }

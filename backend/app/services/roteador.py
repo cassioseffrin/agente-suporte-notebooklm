@@ -17,7 +17,10 @@ import unicodedata
 from pathlib import Path
 from typing import Dict, Any, Optional
 
-CONFIG_FILE = Path(__file__).resolve().parent / "roteador_config.json"
+from ..core.config import BACKEND_DIR
+
+# Mantido em backend/ (fora do pacote) por ser configuração operacional editável no servidor.
+CONFIG_FILE = BACKEND_DIR / "roteador_config.json"
 
 
 def normalizar_texto(texto: Optional[str]) -> str:

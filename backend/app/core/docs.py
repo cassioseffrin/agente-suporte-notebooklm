@@ -21,6 +21,8 @@ from fastapi.openapi.utils import get_openapi
 from fastapi.responses import JSONResponse
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 
+from . import config  # noqa: F401  (carrega o .env antes de ler os.environ abaixo)
+
 DOCS_USER       = os.environ.get("DOCS_USER", "admin")
 DOCS_PASSWORD   = os.environ.get("DOCS_PASSWORD", "")
 DOCS_PUBLIC_URL = os.environ.get("DOCS_PUBLIC_URL", "http://localhost:8000").rstrip("/")
@@ -158,7 +160,7 @@ def _custom_openapi(app: FastAPI):
         for path, methods in schema.get("paths", {}).items():
             for method, op in methods.items():
                 params = op.get("parameters", [])
-                # Endpoints recebem `authorization: str = Header(None)` manualmente;
+                # A dependência verify_api_key declara o header `authorization`;
                 # trocamos o parâmetro pelo security scheme para o Authorize funcionar.
                 needs_auth = any(p["in"] == "header" and p["name"].lower() == "authorization" for p in params)
                 if needs_auth:
