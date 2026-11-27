@@ -20,6 +20,40 @@ from ..schemas import TTSRequest
 
 router = APIRouter()
 
+# Idiomas suportados no TTS de notificações (selecionados no dashboard)
+TTS_LANGUAGES = {
+    "pt-BR": {
+        "name": "português do Brasil",
+        "abbreviations": "(ex: 'vc' -> 'você', 'tb' -> 'também')",
+        # Vozes Kokoro com prefixo "p" = português
+        "voices": {
+            "dora": os.environ.get("KOKORO_VOICE_DORA", "pf_dora"),
+            "alex": os.environ.get("KOKORO_VOICE_ALEX", "pm_alex"),
+            "santa": os.environ.get("KOKORO_VOICE_SANTA", "pm_santa"),
+        },
+    },
+    "en-US": {
+        "name": "inglês americano",
+        "abbreviations": "(ex: 'u' -> 'you', 'pls' -> 'please')",
+        # Vozes Kokoro com prefixo "a" = inglês americano
+        "voices": {
+            "dora": os.environ.get("KOKORO_VOICE_DORA_EN", "af_heart"),
+            "alex": os.environ.get("KOKORO_VOICE_ALEX_EN", "am_michael"),
+            "santa": os.environ.get("KOKORO_VOICE_SANTA_EN", "am_santa"),
+        },
+    },
+    "es": {
+        "name": "espanhol",
+        "abbreviations": "(ex: 'q' -> 'que', 'xq' -> 'porque')",
+        # Vozes Kokoro com prefixo "e" = espanhol
+        "voices": {
+            "dora": os.environ.get("KOKORO_VOICE_DORA_ES", "ef_dora"),
+            "alex": os.environ.get("KOKORO_VOICE_ALEX_ES", "em_alex"),
+            "santa": os.environ.get("KOKORO_VOICE_SANTA_ES", "em_santa"),
+        },
+    },
+}
+
 
 @router.post("/admin/tts", dependencies=[require_api_key])
 async def admin_tts(request: TTSRequest):
@@ -29,9 +63,13 @@ async def admin_tts(request: TTSRequest):
         raise HTTPException(status_code=400, detail="Texto vazio")
 
     selected_voice = (request.voice or "kokoro").lower().strip()
+    language = request.language if request.language in TTS_LANGUAGES else "pt-BR"
+    lang_cfg = TTS_LANGUAGES[language]
 
-    # Cache key isolada por voz selecionada e texto: hash MD5
-    cache_key = hashlib.md5(f"{selected_voice}:{text}".encode("utf-8")).hexdigest()
+    # Cache key isolada por voz, idioma e texto: hash MD5
+    # (pt-BR mantém a chave antiga para reaproveitar o cache existente)
+    cache_prefix = selected_voice if language == "pt-BR" else f"{selected_voice}:{language}"
+    cache_key = hashlib.md5(f"{cache_prefix}:{text}".encode("utf-8")).hexdigest()
     cache_path_wav = TTS_CACHE_DIR / f"{cache_key}.wav"
     cache_path_mp3 = TTS_CACHE_DIR / f"{cache_key}.mp3"
 
@@ -73,11 +111,9 @@ async def admin_tts(request: TTSRequest):
 
         # Mapeamento de vozes para Kokoro TTS (OpenAI-compatible)
         voice_profiles = {
-            "dora": os.environ.get("KOKORO_VOICE_DORA", "pf_dora"),       # Dora (Feminina PT)
             "kokoro": os.environ.get("KOKORO_VOICE_DEFAULT", "af_heart"),  # Kokoro default
             "voicebox": os.environ.get("KOKORO_VOICE_DEFAULT", "af_heart"),# Alias
-            "alex": os.environ.get("KOKORO_VOICE_ALEX", "pm_alex"),       # Alex (Masculina PT)
-            "santa": os.environ.get("KOKORO_VOICE_SANTA", "pm_santa"),    # Santa (Masculina PT)
+            **lang_cfg["voices"],  # dora (feminina), alex e santa (masculinas) no idioma escolhido
         }
 
         if selected_voice != "openai" and KOKORO_URL:
@@ -93,7 +129,7 @@ async def admin_tts(request: TTSRequest):
                             "role": "system",
                             "content": (
                                 "Você é um normalizador de texto para síntese de voz (TTS). "
-                                "Corrija a ortografia, acentuação, pontuação e expanda abreviações (ex: 'vc' -> 'você', 'tb' -> 'também') do texto em português. "
+                                f"Corrija a ortografia, acentuação, pontuação e expanda abreviações {lang_cfg['abbreviations']} do texto em {lang_cfg['name']}. "
                                 "NÃO altere a intenção nem adicione saudações ou explicações. Retorne APENAS o texto corrigido."
                             ),
                         },
@@ -166,7 +202,7 @@ async def admin_tts(request: TTSRequest):
                 model="gpt-4o-mini-tts",
                 voice="coral",
                 input=text,
-                instructions="Fale em português do Brasil com tom profissional.",
+                instructions=f"Fale em {lang_cfg['name']} com tom profissional.",
                 response_format="mp3",
                 speed=1.0,
             )

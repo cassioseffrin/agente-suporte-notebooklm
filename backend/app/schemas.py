@@ -64,6 +64,7 @@ class AgentSyncPromptRequest(BaseModel):
 class TTSRequest(BaseModel):
     text: str
     voice: Optional[str] = "kokoro"  # "kokoro" (default), "dora", "alex", "santa" ou "openai"
+    language: Optional[str] = "pt-BR"  # "pt-BR" (default), "en-US" ou "es"
 
 
 class ReceiptsRequest(BaseModel):
