@@ -9,7 +9,7 @@ import httpx
 from fastapi import APIRouter, File, HTTPException, UploadFile
 
 from ..core.clients import openai_client
-from ..core.config import VOICEBOX_URL
+from ..core.config import STT_TOKEN, STT_URL
 from ..core.security import require_api_key
 from ..core.sse import format_sse, sse_response
 from ..core.state import active_generations, pending_threads, sessions, touch_session
@@ -406,8 +406,8 @@ async def transcribe_audio(
     language: Optional[str] = "pt"
 ):
     """
-    Transcreve áudio do usuário utilizando o serviço Voicebox na LAN (Mac Mini).
-    Possui fallback automático para a API OpenAI Whisper se o Voicebox estiver offline ou desconfigurado.
+    Transcreve o áudio do usuário com o whisper.cpp local (DGX Spark, via STT_URL),
+    na rota compatível com a OpenAI. Se falhar, usa a API OpenAI Whisper como reserva.
     """
     audio_bytes = await file.read()
     if not audio_bytes:
@@ -418,36 +418,34 @@ async def transcribe_audio(
     filename = file.filename or "audio.wav"
     content_type = file.content_type or "audio/wav"
 
-    # 1. Tentar Voicebox se VOICEBOX_URL estiver configurado
-    if VOICEBOX_URL:
+    # 1. STT local (whisper.cpp)
+    if STT_URL:
+        stt_endpoint = f"{STT_URL.rstrip('/')}/v1/audio/transcriptions"
         try:
             async with httpx.AsyncClient(timeout=120.0) as client:
                 files = {"file": (filename, audio_bytes, content_type)}
-                data = {"language": language} if language else {}
+                data = {"response_format": "json", "temperature": "0"}
+                if language:
+                    data["language"] = language
+                headers = {"Authorization": f"Bearer {STT_TOKEN}"} if STT_TOKEN else {}
 
-                print(f"[transcribe] Enviando {len(audio_bytes)} bytes para Voicebox em {VOICEBOX_URL}/transcribe...")
-                response = await client.post(
-                    f"{VOICEBOX_URL}/transcribe",
-                    files=files,
-                    data=data,
-                )
+                print(f"[transcribe] Enviando {len(audio_bytes)} bytes ({content_type}) para STT local em {stt_endpoint}...")
+                response = await client.post(stt_endpoint, files=files, data=data, headers=headers)
 
                 if response.status_code == 200:
                     res_json = response.json()
-                    transcribed_text = res_json.get("text", "").strip()
-                    duration = res_json.get("duration")
-
-                    print(f"[transcribe] Voicebox OK! Texto transcrito ({len(transcribed_text)} chars): {transcribed_text[:80]!r}")
-                    return {
-                        "text": transcribed_text,
-                        "duration": duration,
-                    }
+                    if "error" in res_json:
+                        print(f"[transcribe] STT local retornou erro: {res_json['error']}")
+                    else:
+                        transcribed_text = (res_json.get("text") or "").strip()
+                        print(f"[transcribe] STT local OK! Texto transcrito ({len(transcribed_text)} chars): {transcribed_text[:80]!r}")
+                        return {"text": transcribed_text, "duration": res_json.get("duration")}
                 else:
-                    print(f"[transcribe] Voicebox retornou erro {response.status_code}: {response.text}")
+                    print(f"[transcribe] STT local retornou erro {response.status_code}: {response.text[:300]}")
         except Exception as e:
-            print(f"[transcribe] Falha ao conectar ao Voicebox ({VOICEBOX_URL}): {e}")
+            print(f"[transcribe] Falha ao conectar ao STT local ({stt_endpoint}): {e}")
 
-    # 2. Fallback automático para OpenAI Whisper se o Voicebox falhar ou não estiver configurado
+    # 2. Reserva: OpenAI Whisper, se o STT local falhar ou não estiver configurado
     try:
         print(f"[transcribe] Usando fallback OpenAI Whisper (whisper-1)...")
         audio_file = BytesIO(audio_bytes)
@@ -466,4 +464,4 @@ async def transcribe_audio(
         }
     except Exception as e:
         print(f"[transcribe] Erro grave no fallback OpenAI Whisper: {e}")
-        raise HTTPException(status_code=500, detail=f"Erro ao transcrever áudio: {e}")
+        raise HTTPException(status_code=503, detail="Serviço de transcrição indisponível no momento.")

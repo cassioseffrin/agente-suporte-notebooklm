@@ -25,6 +25,10 @@ BACKEND_API_KEY        = os.environ.get("BACKEND_API_KEY", "")
 VOICEBOX_URL           = os.environ.get("VOICEBOX_URL", "")
 KOKORO_URL             = os.environ.get("KOKORO_URL", VOICEBOX_URL or "https://tts.arpasistemas.com.br")
 KOKORO_TOKEN           = os.environ.get("KOKORO_TOKEN", "")
+# STT local: whisper.cpp no DGX Spark (rota compatível OpenAI /v1/audio/transcriptions).
+# Mesmo esquema de API key do nginx do Kokoro; por padrão usa o mesmo token.
+STT_URL                = os.environ.get("STT_URL", "https://stt.arpasistemas.com.br")
+STT_TOKEN              = os.environ.get("STT_TOKEN", KOKORO_TOKEN)
 
 # GPT-OSS via LiteLLM (DGX Spark)
 LITELLM_API_BASE       = os.environ.get("LITELLM_API_BASE", "https://apiai.arpasistemas.com.br/v1")
