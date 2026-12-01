@@ -397,7 +397,10 @@ async def update_message_feedback(chat_id: int, request: MessageFeedbackRequest)
 # Voicebox Audio - Transcrição de Áudio (STT - Speech to Text)
 # ---------------------------------------------------------------------------
 
-@router.post("/transcribe")
+MAX_AUDIO_BYTES = 25 * 1024 * 1024  # limite do Whisper
+
+
+@router.post("/transcribe", dependencies=[require_api_key])
 async def transcribe_audio(
     file: UploadFile = File(...),
     language: Optional[str] = "pt"
@@ -409,6 +412,8 @@ async def transcribe_audio(
     audio_bytes = await file.read()
     if not audio_bytes:
         raise HTTPException(status_code=400, detail="Arquivo de áudio vazio")
+    if len(audio_bytes) > MAX_AUDIO_BYTES:
+        raise HTTPException(status_code=413, detail="Áudio muito grande (máx. 25 MB)")
 
     filename = file.filename or "audio.wav"
     content_type = file.content_type or "audio/wav"
