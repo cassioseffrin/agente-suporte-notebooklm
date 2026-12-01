@@ -15,10 +15,25 @@ from fastapi import APIRouter, File, HTTPException, UploadFile
 from ..core.config import BACKEND_DIR
 from ..core.security import require_api_key
 from ..repositories import agents as agents_repo
+from ..repositories import notebooklm_profiles as profiles_repo
 from ..schemas import RenameProfileRequest
 from ..services.notebooklm import get_notebooklm_cmd
 
 router = APIRouter()
+
+
+def _iso_utc(dt: datetime | None) -> str | None:
+    """Timestamp UTC (naive) do banco -> ISO 8601 com 'Z'."""
+    return dt.isoformat() + "Z" if dt else None
+
+
+def _get_renewals() -> dict[str, dict]:
+    """Renovações registradas no banco (falha no banco não derruba o status)."""
+    try:
+        return profiles_repo.get_renewals()
+    except Exception as e:
+        print(f"[authStatus] Erro ao buscar renovações no banco: {e}")
+        return {}
 
 
 @router.get("/refreshAuth", dependencies=[require_api_key])
@@ -120,6 +135,23 @@ async def upload_auth_state(
     except Exception as e:
         print(f"[uploadAuthState] erro na validação (profile={profile}): {e}")
 
+    # --- 5. Registrar a data/hora da renovação no banco ---
+    renewed_at = datetime.utcnow()
+    expires = [
+        c["expires"] for c in data.get("cookies", [])
+        if isinstance(c, dict) and isinstance(c.get("expires"), (int, float)) and c["expires"] > 0
+    ]
+    try:
+        profiles_repo.register_renewal(
+            profile,
+            renewed_at,
+            valid,
+            cookies_count,
+            datetime.utcfromtimestamp(min(expires)) if expires else None,
+        )
+    except Exception as e:
+        print(f"[uploadAuthState] erro ao registrar renovação no banco (profile={profile}): {e}")
+
     return {
         "status": "ok",
         "profile": profile,
@@ -127,6 +159,7 @@ async def upload_auth_state(
         "valid": valid,
         "bytes": len(content),
         "cookies_count": cookies_count,
+        "renewed_at": _iso_utc(renewed_at),
         "message": (
             f"✅ Autenticação renovada e validada com sucesso! (profile: {profile})"
             if valid else
@@ -143,6 +176,8 @@ async def auth_status(profile: str = "default"):
     """
 
     profile = profile.strip() or "default"
+    renewal = _get_renewals().get(profile) or {}
+    renewed_at = _iso_utc(renewal.get("renewed_at"))
 
     # Tentar profile-based path primeiro, fallback para legacy path
     profile_file = Path.home() / ".notebooklm" / "profiles" / profile / "storage_state.json"
@@ -160,6 +195,7 @@ async def auth_status(profile: str = "default"):
             "cookies_count": 0,
             "expires_at": None,
             "file_age_hours": None,
+            "renewed_at": renewed_at,
             "message": f"Arquivo storage_state.json não encontrado para o profile '{profile}'.",
         }
 
@@ -218,6 +254,7 @@ async def auth_status(profile: str = "default"):
             "cookies_count": cookies_count,
             "expires_at": expires_at_iso,
             "file_age_hours": file_age_hours,
+            "renewed_at": renewed_at,
             "message": message,
         }
     except Exception as e:
@@ -228,6 +265,7 @@ async def auth_status(profile: str = "default"):
             "cookies_count": 0,
             "expires_at": None,
             "file_age_hours": None,
+            "renewed_at": renewed_at,
             "message": f"Erro ao verificar o arquivo: {e}",
         }
 
@@ -268,8 +306,10 @@ async def auth_status_all():
                     profiles_map[p_name] = []
 
     # 2. Para cada profile, verificar o status do storage_state.json
+    renewals = _get_renewals()
     results = []
     for profile_name, agents_list in sorted(profiles_map.items()):
+        renewed_at = _iso_utc((renewals.get(profile_name) or {}).get("renewed_at"))
         profile_file = Path.home() / ".notebooklm" / "profiles" / profile_name / "storage_state.json"
         legacy_file = Path.home() / ".notebooklm" / "storage_state.json"
 
@@ -286,6 +326,7 @@ async def auth_status_all():
                 "cookies_count": 0,
                 "expires_at": None,
                 "file_age_hours": None,
+                "renewed_at": renewed_at,
                 "message": f"Sem autenticação configurada.",
             })
             continue
@@ -333,6 +374,7 @@ async def auth_status_all():
                 "cookies_count": cookies_count,
                 "expires_at": expires_at_iso,
                 "file_age_hours": file_age_hours,
+                "renewed_at": renewed_at,
                 "message": message,
             })
         except Exception as e:
@@ -344,6 +386,7 @@ async def auth_status_all():
                 "cookies_count": 0,
                 "expires_at": None,
                 "file_age_hours": None,
+                "renewed_at": renewed_at,
                 "message": f"Erro: {e}",
             })
 
@@ -428,6 +471,7 @@ async def rename_profile(request: RenameProfileRequest):
             
     try:
         db_updated = agents_repo.rename_profile(old_p, new_p)
+        profiles_repo.rename_profile(old_p, new_p)
         print(f"[renameProfile] {db_updated} agentes atualizados de {old_p} para {new_p}")
     except Exception as e:
         print(f"[renameProfile] Erro no banco de dados: {e}")

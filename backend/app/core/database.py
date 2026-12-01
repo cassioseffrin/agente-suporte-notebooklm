@@ -250,7 +250,19 @@ def ensure_tables():
                     feedback_rating INTEGER     CHECK (feedback_rating >= 1 AND feedback_rating <= 5)
                 );
                 """)
-        print("[DB] Tabelas agent, user, auditor, chat, thread e chat_thread verificadas/criadas com sucesso.")
+                # 7. Tabela notebooklm_profile (conta Google por profile: registro das renovações de autenticação)
+                cur.execute("""
+                CREATE TABLE IF NOT EXISTS notebooklm_profile (
+                    profile          VARCHAR(100) PRIMARY KEY,
+                    renewed_at       TIMESTAMP,
+                    renewed_valid    BOOLEAN,
+                    cookies_count    INTEGER,
+                    cookies_expire_at TIMESTAMP,
+                    creation         TIMESTAMP    NOT NULL DEFAULT NOW(),
+                    modification     TIMESTAMP    NOT NULL DEFAULT NOW()
+                );
+                """)
+        print("[DB] Tabelas agent, user, auditor, chat, thread, chat_thread e notebooklm_profile verificadas/criadas com sucesso.")
     except Exception as e:
         print("[DB] Erro ao criar tabelas:", e)
     finally:
