@@ -70,3 +70,10 @@ class TTSRequest(BaseModel):
 class ReceiptsRequest(BaseModel):
     delivered: list[int] = []
     read: list[int] = []
+
+
+class AtendimentoHumanoRequest(BaseModel):
+    cnpj: str
+    email: str
+    nome: Optional[str] = None
+    agentName: str  # VIMBO / CONTROL → define o sistema

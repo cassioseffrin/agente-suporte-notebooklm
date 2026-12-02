@@ -30,6 +30,19 @@ KOKORO_TOKEN           = os.environ.get("KOKORO_TOKEN", "")
 STT_URL                = os.environ.get("STT_URL", "https://stt.arpasistemas.com.br")
 STT_TOKEN              = os.environ.get("STT_TOKEN", KOKORO_TOKEN)
 
+# Atendimento humano (Canal Aberto Bitrix24) — ver manuais/guia-widget-arpa.md
+# CHAVE_ASSINATURA: fornecida pela ARPA, igual para todos os sistemas.
+# SEGREDO_HASH_<SISTEMA>: um por sistema (openssl rand -hex 32); trocar zera o histórico do Bitrix.
+CHAVE_ASSINATURA       = os.environ.get("CHAVE_ASSINATURA", "")
+SEGREDO_HASH_POR_SISTEMA = {
+    "Control": os.environ.get("SEGREDO_HASH_CONTROL", ""),
+    "Vimbo":   os.environ.get("SEGREDO_HASH_VIMBO", ""),
+}
+BITRIX_LOADER_URL      = os.environ.get(
+    "BITRIX_LOADER_URL",
+    "https://cdn.bitrix24.com.br/b19913083/crm/site_button/loader_7_y7l8t9.js",
+)
+
 # GPT-OSS via LiteLLM (DGX Spark)
 LITELLM_API_BASE       = os.environ.get("LITELLM_API_BASE", "https://apiai.arpasistemas.com.br/v1")
 LITELLM_API_KEY        = os.environ.get("LITELLM_API_KEY", "")

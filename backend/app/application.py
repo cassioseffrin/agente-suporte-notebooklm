@@ -9,7 +9,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from .core import config  # noqa: F401  (carrega o .env antes dos demais módulos)
 from .core.database import close_pool, ensure_tables
 from .core.docs import setup_docs
-from .routers import admin, agents, auth, chat, dashboard, faq, health, notebooklm_auth, presence, threads
+from .routers import admin, agents, atendimento, auth, chat, dashboard, faq, health, notebooklm_auth, presence, threads
 from .tasks import session_cleanup_loop, tts_cache_cleanup_loop
 
 # Ordem de registro das rotas (afeta a ordem no Swagger)
@@ -24,6 +24,7 @@ ROUTERS = (
     admin.router,
     presence.router,
     faq.router,
+    atendimento.router,
 )
 
 
