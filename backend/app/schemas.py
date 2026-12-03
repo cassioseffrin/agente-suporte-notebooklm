@@ -43,6 +43,11 @@ class RenameProfileRequest(BaseModel):
     new_profile: str
 
 
+class DeleteProfileRequest(BaseModel):
+    profile: str
+    confirm: str  # precisa repetir exatamente o nome do profile
+
+
 class AgentUpdateRequest(BaseModel):
     title: Optional[str] = None
     name: Optional[str] = None

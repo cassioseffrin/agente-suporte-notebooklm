@@ -58,3 +58,10 @@ def rename_profile(old_profile: str, new_profile: str) -> None:
             (new_profile, old_profile, new_profile),
         )
         cur.execute("DELETE FROM notebooklm_profile WHERE profile = %s;", (old_profile,))
+
+
+def delete_profile(profile: str) -> bool:
+    """Remove o registro de renovações do profile. Retorna se havia registro."""
+    with get_cursor() as cur:
+        cur.execute("DELETE FROM notebooklm_profile WHERE profile = %s RETURNING profile;", (profile,))
+        return cur.fetchone() is not None

@@ -16,7 +16,7 @@ from ..core.config import BACKEND_DIR
 from ..core.security import require_api_key
 from ..repositories import agents as agents_repo
 from ..repositories import notebooklm_profiles as profiles_repo
-from ..schemas import RenameProfileRequest
+from ..schemas import DeleteProfileRequest, RenameProfileRequest
 from ..services.notebooklm import get_notebooklm_cmd
 
 router = APIRouter()
@@ -599,4 +599,66 @@ async def rename_profile(request: RenameProfileRequest):
         "disk_renamed": disk_renamed,
         "agents_updated": db_updated,
         "message": f"Profile renomeado com sucesso! {db_updated} agente(s) e arquivos de sessão atualizados."
+    }
+
+
+@router.post("/deleteProfile", dependencies=[require_api_key])
+async def delete_profile(request: DeleteProfileRequest):
+    """
+    Exclui um profile de autenticação de forma segura:
+    1. Exige `confirm` igual ao nome do profile (confirmação digitada).
+    2. Recusa (409) se algum agente ativo ainda usa o profile.
+    3. Não apaga os arquivos: move ~/.notebooklm/profiles/<profile> para
+       ~/.notebooklm/deleted_profiles/<profile>-<timestamp> (recuperável; o cron deixa de vê-lo).
+    4. Remove o registro de renovações do banco.
+    """
+    profile = request.profile.strip()
+    if not _PROFILE_RE.fullmatch(profile) or profile in (".", ".."):
+        raise HTTPException(status_code=400, detail="Nome de profile inválido.")
+    if request.confirm.strip() != profile:
+        raise HTTPException(status_code=400, detail="Confirmação não confere com o nome do profile.")
+
+    try:
+        agents = agents_repo.list_active_agents_by_profile(profile)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Erro ao verificar agentes do profile: {e}")
+    if agents:
+        names = ", ".join(a["title"] or a["name"] for a in agents)
+        raise HTTPException(
+            status_code=409,
+            detail=f"O profile '{profile}' ainda é usado por {len(agents)} agente(s) ativo(s): {names}. "
+                   "Mova esses agentes para outro profile antes de excluir.",
+        )
+
+    profile_dir = Path.home() / ".notebooklm" / "profiles" / profile
+    archived_to = None
+    if profile_dir.is_dir():
+        trash_dir = Path.home() / ".notebooklm" / "deleted_profiles"
+        trash_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(trash_dir, 0o700)
+        target = trash_dir / f"{profile}-{datetime.utcnow().strftime('%Y%m%d%H%M%S')}"
+        try:
+            shutil.move(str(profile_dir), str(target))
+        except Exception as e:
+            print(f"[deleteProfile] Erro ao arquivar pasta do profile {profile}: {e}")
+            raise HTTPException(status_code=500, detail=f"Erro ao arquivar os arquivos do profile: {e}")
+        archived_to = str(target)
+        print(f"[deleteProfile] profile={profile} arquivado em {target}")
+
+    try:
+        db_deleted = profiles_repo.delete_profile(profile)
+    except Exception as e:
+        print(f"[deleteProfile] Erro no banco (profile={profile}): {e}")
+        raise HTTPException(status_code=500, detail=f"Pasta arquivada, mas houve erro no banco de dados: {e}")
+
+    if not archived_to and not db_deleted:
+        raise HTTPException(status_code=404, detail=f"Profile '{profile}' não encontrado.")
+
+    return {
+        "status": "ok",
+        "profile": profile,
+        "archived_to": archived_to,
+        "db_deleted": db_deleted,
+        "message": f"Profile '{profile}' excluído. Os arquivos de sessão foram arquivados no servidor"
+                   + (f" ({archived_to})." if archived_to else "."),
     }

@@ -186,6 +186,19 @@ def list_active_agents_with_profile() -> list[dict]:
         return cur.fetchall()
 
 
+def list_active_agents_by_profile(profile: str) -> list[dict]:
+    """Agentes ativos que usam o profile (bloqueiam a exclusão do profile)."""
+    with get_cursor(dict_rows=True) as cur:
+        cur.execute("""
+            SELECT id, name, title
+            FROM agent
+            WHERE active = TRUE
+              AND LOWER(TRIM(COALESCE(notebooklm_profile, 'default'))) = LOWER(TRIM(%s))
+            ORDER BY sort_order ASC;
+        """, (profile,))
+        return cur.fetchall()
+
+
 def rename_profile(old_profile: str, new_profile: str) -> int:
     """Troca o notebooklm_profile dos agentes. Retorna quantos foram atualizados."""
     with get_cursor() as cur:
