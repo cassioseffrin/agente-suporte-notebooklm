@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import sys
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -55,17 +56,33 @@ async def _run_cli(cmd: list[str], timeout: int) -> tuple[bool, str]:
     return proc.returncode == 0, (stderr.decode().strip() or stdout.decode().strip())[:300]
 
 
+# Cookies que de fato mantêm a sessão Google. Os demais (ex.: __Secure-STRP, que vive
+# minutos) expiram sozinhos sem afetar o login e não devem definir a expiração.
+_AUTH_COOKIES = {
+    "SID", "HSID", "SSID", "APISID", "SAPISID",
+    "__Secure-1PSID", "__Secure-3PSID", "__Secure-1PSIDTS", "__Secure-3PSIDTS",
+}
+
+
+def _session_expiry_ts(cookies: list) -> float | None:
+    """Expiração (epoch) mais cedo entre os cookies de autenticação; fallback: todos."""
+    def _exp(c):
+        e = c.get("expires") if isinstance(c, dict) else None
+        return e if isinstance(e, (int, float)) and e > 0 else None
+
+    auth = [e for c in cookies if c.get("name") in _AUTH_COOKIES and (e := _exp(c))]
+    expires = auth or [e for c in cookies if (e := _exp(c))]
+    return min(expires) if expires else None
+
+
 def _cookies_summary(session_file: Path) -> tuple[int, datetime | None]:
-    """(quantidade de cookies, expiração mais cedo) do storage_state.json."""
+    """(quantidade de cookies, expiração da sessão) do storage_state.json."""
     try:
         cookies = json.loads(session_file.read_text()).get("cookies", [])
     except Exception:
         return 0, None
-    expires = [
-        c["expires"] for c in cookies
-        if isinstance(c, dict) and isinstance(c.get("expires"), (int, float)) and c["expires"] > 0
-    ]
-    return len(cookies), (datetime.utcfromtimestamp(min(expires)) if expires else None)
+    exp = _session_expiry_ts(cookies)
+    return len(cookies), (datetime.utcfromtimestamp(exp) if exp else None)
 
 
 async def _upload_master_token(profile: str, content: bytes, data: dict) -> dict:
@@ -320,16 +337,10 @@ async def auth_status(profile: str = "default"):
         cookies = data.get("cookies", [])
         cookies_count = len(cookies)
 
-        # Encontrar a data de expiração mais próxima entre todos os cookies
-        now_ts = datetime.utcnow().timestamp()
-        expires_timestamps = []
-        for c in cookies:
-            exp = c.get("expires")
-            if exp and isinstance(exp, (int, float)) and exp > 0:
-                expires_timestamps.append(exp)
-
-        if expires_timestamps:
-            nearest_expiry_ts = min(expires_timestamps)
+        # Expiração da sessão (cookies de autenticação Google)
+        now_ts = time.time()
+        nearest_expiry_ts = _session_expiry_ts(cookies)
+        if nearest_expiry_ts:
             nearest_expiry = datetime.utcfromtimestamp(nearest_expiry_ts)
             is_expired = nearest_expiry_ts < now_ts
             expires_at_iso = nearest_expiry.isoformat() + "Z"
@@ -452,15 +463,9 @@ async def auth_status_all():
             cookies = data.get("cookies", [])
             cookies_count = len(cookies)
 
-            now_ts = datetime.utcnow().timestamp()
-            expires_timestamps = []
-            for c in cookies:
-                exp = c.get("expires")
-                if exp and isinstance(exp, (int, float)) and exp > 0:
-                    expires_timestamps.append(exp)
-
-            if expires_timestamps:
-                nearest_expiry_ts = min(expires_timestamps)
+            now_ts = time.time()
+            nearest_expiry_ts = _session_expiry_ts(cookies)
+            if nearest_expiry_ts:
                 nearest_expiry = datetime.utcfromtimestamp(nearest_expiry_ts)
                 is_expired = nearest_expiry_ts < now_ts
                 expires_at_iso = nearest_expiry.isoformat() + "Z"
