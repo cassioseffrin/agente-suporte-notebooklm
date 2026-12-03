@@ -36,11 +36,112 @@ def _get_renewals() -> dict[str, dict]:
         return {}
 
 
-@router.get("/refreshAuth", dependencies=[require_api_key])
-async def refresh_auth():
+_PROFILE_RE = re.compile(r"[A-Za-z0-9_.-]+")
+_MASTER_TOKEN_KEYS = {"master_token", "email", "android_id"}
+
+
+async def _run_cli(cmd: list[str], timeout: int) -> tuple[bool, str]:
+    """Executa o notebooklm e devolve (ok, saída de erro resumida)."""
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+        )
+        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+    except asyncio.TimeoutError:
+        proc.kill()
+        return False, f"timeout ({timeout}s)"
+    except Exception as e:
+        return False, str(e)
+    return proc.returncode == 0, (stderr.decode().strip() or stdout.decode().strip())[:300]
+
+
+def _cookies_summary(session_file: Path) -> tuple[int, datetime | None]:
+    """(quantidade de cookies, expiração mais cedo) do storage_state.json."""
+    try:
+        cookies = json.loads(session_file.read_text()).get("cookies", [])
+    except Exception:
+        return 0, None
+    expires = [
+        c["expires"] for c in cookies
+        if isinstance(c, dict) and isinstance(c.get("expires"), (int, float)) and c["expires"] > 0
+    ]
+    return len(cookies), (datetime.utcfromtimestamp(min(expires)) if expires else None)
+
+
+async def _upload_master_token(profile: str, content: bytes, data: dict) -> dict:
     """
-    Renova a autenticação do NotebookLM via auth_manager.
-    Lê as variáveis MAC_HOST e MAC_USER do ambiente.
+    Salva o master_token.json do profile (permissão 600) e gera o storage_state.json
+    a partir dele. Se a geração falhar, restaura o master_token anterior.
+    """
+    if not all(isinstance(data[k], str) and data[k] for k in _MASTER_TOKEN_KEYS):
+        raise HTTPException(status_code=400, detail="master_token.json inválido: campos vazios.")
+
+    profile_dir = Path.home() / ".notebooklm" / "profiles" / profile
+    profile_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(profile_dir, 0o700)
+    token_file = profile_dir / "master_token.json"
+    session_file = profile_dir / "storage_state.json"
+    backup = token_file.with_suffix(".json.bak")
+
+    had_previous = token_file.exists()
+    if had_previous:
+        shutil.copy2(token_file, backup)
+
+    # Grava já com 0600 (o arquivo equivale à senha da conta Google)
+    fd = os.open(token_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "wb") as f:
+        f.write(content)
+    os.chmod(token_file, 0o600)
+    print(f"[uploadAuthState] profile={profile} master_token.json recebido (conta {data['email']})")
+
+    # Gera cookies a partir do master token e confirma que funcionam
+    binary = get_notebooklm_cmd(profile)[0]
+    ok, err = await _run_cli(
+        [binary, "-p", profile, "login", "--master-token-refresh", "--storage", str(session_file)],
+        timeout=120,
+    )
+    if ok:
+        ok, err = await _run_cli(get_notebooklm_cmd(profile, "auth", "refresh", "--verify", "--quiet"), timeout=120)
+
+    if not ok:
+        print(f"[uploadAuthState] master token rejeitado (profile={profile}): {err}")
+        if had_previous:
+            shutil.copy2(backup, token_file)
+        else:
+            token_file.unlink(missing_ok=True)
+        raise HTTPException(
+            status_code=400,
+            detail=f"O master token não conseguiu gerar uma sessão válida; arquivo descartado. Detalhe: {err}",
+        )
+
+    renewed_at = datetime.utcnow()
+    cookies_count, expires_at = _cookies_summary(session_file)
+    try:
+        profiles_repo.register_renewal(profile, renewed_at, True, cookies_count, expires_at)
+    except Exception as e:
+        print(f"[uploadAuthState] erro ao registrar renovação no banco (profile={profile}): {e}")
+
+    return {
+        "status": "ok",
+        "profile": profile,
+        "kind": "master_token",
+        "saved": True,
+        "valid": True,
+        "bytes": len(content),
+        "cookies_count": cookies_count,
+        "renewed_at": _iso_utc(renewed_at),
+        "message": (
+            f"✅ Master token salvo e sessão gerada para {data['email']} (profile: {profile}). "
+            "O cron passa a renovar esta conta sozinho."
+        ),
+    }
+
+
+@router.get("/refreshAuth", dependencies=[require_api_key])
+async def refresh_auth(profile: str | None = None):
+    """
+    Renova a autenticação do NotebookLM via auth_manager (todos os profiles, ou só `profile`).
+    Lê as variáveis MAC_HOST e MAC_USER do ambiente (fallback via SCP).
     """
 
     auth_manager_path = BACKEND_DIR / "auth_manager.py"
@@ -55,13 +156,21 @@ async def refresh_auth():
         loop = asyncio.get_event_loop()
         result = await loop.run_in_executor(
             None,
-            lambda: auth_module.check_and_renew(mac_host=mac_host, mac_user=mac_user)
+            lambda: auth_module.check_and_renew(
+                mac_host=mac_host, mac_user=mac_user, profile=(profile or "").strip() or None
+            )
         )
-        return {"status": "ok", "renewed": result}
-    except SystemExit:
-        raise HTTPException(status_code=500, detail="Renovação de autenticação falhou. Intervenção manual necessária.")
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Erro ao renovar autenticação: {e}")
+
+    failed = [name for name, ok in result.items() if not ok]
+    if not result or failed:
+        raise HTTPException(
+            status_code=500,
+            detail=f"Renovação falhou para: {', '.join(failed) or 'nenhum profile encontrado'}. "
+                   "Intervenção manual necessária.",
+        )
+    return {"status": "ok", "renewed": result}
 
 
 @router.post("/uploadAuthState", dependencies=[require_api_key])
@@ -70,14 +179,17 @@ async def upload_auth_state(
     profile: str = "default",
 ):
     """
-    Recebe o storage_state.json do NotebookLM via upload e salva no servidor.
-    Salva no diretório do profile especificado (~/.notebooklm/profiles/<profile>/).
-    Após salvar, valida executando 'notebooklm -p <profile> list'.
+    Recebe um arquivo de autenticação do NotebookLM e salva no profile
+    (~/.notebooklm/profiles/<profile>/). Aceita dois tipos:
+      - storage_state.json (cookies): salva e valida com 'notebooklm list'.
+      - master_token.json (login --master-token): salva com permissão 600 e gera
+        o storage_state.json a partir dele (o keepalive do cron passa a renovar sozinho).
     """
 
-
-    # Sanitizar nome do profile
+    # Sanitizar nome do profile (vira nome de diretório)
     profile = profile.strip() or "default"
+    if not _PROFILE_RE.fullmatch(profile) or profile in (".", ".."):
+        raise HTTPException(status_code=400, detail="Nome de profile inválido.")
 
     # --- 1. Ler conteúdo ---
     content = await file.read()
@@ -90,11 +202,14 @@ async def upload_auth_state(
     except json.JSONDecodeError as e:
         raise HTTPException(status_code=400, detail=f"Arquivo JSON inválido: {e}")
 
+    if isinstance(data, dict) and _MASTER_TOKEN_KEYS <= data.keys():
+        return await _upload_master_token(profile, content, data)
+
     if not isinstance(data, dict) or "cookies" not in data:
         raise HTTPException(
             status_code=400,
-            detail="Estrutura inválida: o arquivo deve conter a chave 'cookies'. "
-                   "Certifique-se de que é o ~/.notebooklm/storage_state.json correto."
+            detail="Estrutura inválida: envie o storage_state.json (chave 'cookies') "
+                   "ou o master_token.json do profile."
         )
 
     cookies_count = len(data.get("cookies", []))
