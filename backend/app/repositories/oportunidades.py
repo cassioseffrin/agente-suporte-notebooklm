@@ -32,6 +32,19 @@ def produtos_da_thread(thread_id: str) -> set[str]:
         return {r[0] for r in cur.fetchall()}
 
 
+def agente_da_thread(thread_id: str) -> dict | None:
+    """Agente (name, title) que atende a conversa — indica o produto que o cliente já usa."""
+    with get_cursor(dict_rows=True) as cur:
+        cur.execute("""
+            SELECT a.name, a.title FROM chat c
+            JOIN chat_thread ct ON ct.chat_id = c.id
+            JOIN agent a ON a.id = c.agent_id
+            WHERE ct.thread_id = %s
+            ORDER BY c.id ASC LIMIT 1;
+        """, (thread_id,))
+        return cur.fetchone()
+
+
 def mensagens_recentes(thread_id: str, limite: int) -> list[dict]:
     """Últimas mensagens da conversa (ordem cronológica) para a análise comercial."""
     with get_cursor(dict_rows=True) as cur:

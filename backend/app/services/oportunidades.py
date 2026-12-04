@@ -16,6 +16,7 @@ import json
 import os
 import re
 import time
+import unicodedata
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
@@ -34,6 +35,50 @@ OPORTUNIDADE_CONFIANCA_MIN  = float(os.environ.get("OPORTUNIDADE_CONFIANCA_MIN",
 OPORTUNIDADE_MAX_CONCORRENCIA = int(os.environ.get("OPORTUNIDADE_MAX_CONCORRENCIA", "2"))
 OPORTUNIDADE_LLM_MODEL      = os.environ.get("OPORTUNIDADE_LLM_MODEL", ROTEADOR_LLM_MODEL)
 PORTFOLIO_MD_PATH           = Path(os.environ.get("PORTFOLIO_MD_PATH", PROJECT_ROOT / "manuais" / "portfolio_produtos.md"))
+
+# Produtos que o cliente JÁ USA, deduzidos do agente da conversa (nome + título do agente).
+# Nunca viram oportunidade. Regex sobre o texto normalizado (minúsculo, sem acento).
+# "control" cobre CONTROL, CONTROLOLD, Interno - Control / PDV, Pratto Control...
+PRODUTOS_POR_AGENTE_REGRAS: list[tuple[str, list[str]]] = [
+    (r"\bcontrol\b",            ["sistemacontrol"]),
+    (r"\bpdv\b",                ["sistemacontrol"]),   # PDV Varejo / Control PDV fazem parte do Control
+    (r"\bpratto\b",             ["pratto"]),
+    (r"\barpag\b",              ["arpag"]),
+    (r"\bsmart\b",              ["SMART"]),
+    (r"\b(os|ordem de servico)\b", ["ordemdeservico"]),
+]
+# Override/complemento por agente (name exato), ex.: {"DIBEM": ["sistemacontrol", "TEF"]}
+try:
+    PRODUTOS_POR_AGENTE_EXTRA: dict[str, list[str]] = json.loads(os.environ.get("OPORTUNIDADE_PRODUTOS_POR_AGENTE", "{}") or "{}")
+except ValueError:
+    print("[OPORTUNIDADE] OPORTUNIDADE_PRODUTOS_POR_AGENTE inválido (JSON); ignorado")
+    PRODUTOS_POR_AGENTE_EXTRA = {}
+
+
+def _normalizar(texto: str) -> str:
+    t = unicodedata.normalize("NFD", texto or "")
+    t = "".join(c for c in t if unicodedata.category(c) != "Mn").lower()
+    return re.sub(r"[^a-z0-9]+", " ", t).strip()
+
+
+def produtos_do_agente(agente: Optional[dict], produtos: list[dict]) -> set[str]:
+    """IDs de produto que o cliente já possui, a partir do agente que o atende."""
+    if not agente:
+        return set()
+    name, title = agente.get("name") or "", agente.get("title") or ""
+    texto = _normalizar(f"{name} {title}")
+    ids = {p["id"] for p in produtos}
+    ja = set(PRODUTOS_POR_AGENTE_EXTRA.get(name, []))
+    for padrao, pids in PRODUTOS_POR_AGENTE_REGRAS:
+        if re.search(padrao, texto):
+            ja.update(pids)
+    # Genérico: produto cujo nome ou id aparece no nome/título do agente (cobre produtos novos)
+    for p in produtos:
+        for chave in (_normalizar(p["nome"]), _normalizar(p["id"])):
+            if len(chave) >= 4 and re.search(rf"\b{re.escape(chave)}\b", texto):
+                ja.add(p["id"])
+    return ja & ids
+
 
 ROTULOS = {"usuario": "CLIENTE", "agente": "ASSISTENTE IA", "auditor": "ATENDENTE HUMANO"}
 
@@ -135,7 +180,9 @@ Registre uma oportunidade somente quando houver sinal concreto na fala do CLIENT
 NÃO registre:
 - dúvidas de uso de um recurso que o cliente claramente já possui;
 - saudações, agradecimentos, reclamações genéricas sem relação com um produto;
-- produtos que já estão na lista "JÁ REGISTRADAS".
+- produtos que já estão na lista "JÁ REGISTRADAS";
+- NUNCA o produto que o cliente JÁ USA (o do agente que o atende, lista "CLIENTE JÁ USA"): se ele pede um recurso,
+  relatório ou ajuda desse produto, é suporte, não venda.
 
 Use apenas ids do portfólio. `confianca` vai de 0 a 1 (>= 0.8 só com sinal explícito).
 `trecho` deve ser uma citação curta e literal da fala do cliente. `motivo` explica em 1-2 frases, em português,
@@ -223,14 +270,20 @@ async def analisar_conversa(thread_id: str) -> list[dict]:
     if not any(m["origem"] == "usuario" for m in msgs):
         return []
     ja = await run_in_thread(repo.produtos_da_thread, thread_id)
-    if len(ja) >= len(por_id):
+    agente = await run_in_thread(repo.agente_da_thread, thread_id)
+    ja_usa = produtos_do_agente(agente, produtos)
+    if len(ja | ja_usa) >= len(por_id):
         return []
 
     conversa = "\n".join(
         f"{ROTULOS.get(m['origem'], m['origem'].upper())}: {(m['message'] or '')[:600]}" for m in msgs
     )
     ja_txt = ", ".join(sorted(ja)) or "nenhuma"
-    user_prompt = (f"PORTFÓLIO:\n{catalogo}\n\nJÁ REGISTRADAS nesta conversa: {ja_txt}\n\n"
+    agente_txt = (agente or {}).get("title") or (agente or {}).get("name") or "desconhecido"
+    usa_txt = ", ".join(f"{por_id[i]['nome']} (id={i})" for i in sorted(ja_usa)) or "não identificado"
+    user_prompt = (f"PORTFÓLIO:\n{catalogo}\n\nAGENTE QUE ATENDE O CLIENTE: {agente_txt}\n"
+                   f"CLIENTE JÁ USA (nunca sugerir): {usa_txt}\n"
+                   f"JÁ REGISTRADAS nesta conversa: {ja_txt}\n\n"
                    f"CONVERSA (mais recente por último):\n{conversa}")
 
     async with _sem():
@@ -252,6 +305,9 @@ async def analisar_conversa(thread_id: str) -> list[dict]:
             conf = max(0.0, min(1.0, float(c.get("confianca") or 0)))
         except (TypeError, ValueError):
             conf = 0.0
+        if pid in ja_usa:
+            print(f"[OPORTUNIDADE] Thread {thread_id}: descartada '{pid}' — cliente já usa (agente {agente_txt})")
+            continue
         if pid not in por_id or pid in ja or conf < OPORTUNIDADE_CONFIANCA_MIN:
             continue
         p = por_id[pid]
