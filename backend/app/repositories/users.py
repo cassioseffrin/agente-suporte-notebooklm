@@ -45,7 +45,7 @@ def authenticate_auditor(login: str, senha: str):
     """Auditor com login/senha informados, ou None."""
     with get_cursor(dict_rows=True) as cur:
         cur.execute(
-            "SELECT id, login, name, nickname, icon_svg, email FROM auditor WHERE login = %s AND senha = %s",
+            "SELECT id, login, name, nickname, icon_svg, email, perfil FROM auditor WHERE login = %s AND senha = %s",
             (login, senha)
         )
         return cur.fetchone()

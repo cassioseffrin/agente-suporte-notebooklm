@@ -33,6 +33,7 @@ from ..services.chat_store import (
 from ..services.company import enrich_company_data_bg
 from ..services.llm import generate_and_update_subject, rewrite_query_with_context
 from ..services.notebooklm import query_notebooklm
+from ..services.oportunidades import agendar_analise
 from ..services.realtime import (
     broadcast_admin_event,
     broadcast_thread_update,
@@ -113,6 +114,9 @@ async def chat(request: ChatRequest):
 
     # Notifica o auditor assim que a mensagem chega (antes da IA pensar)
     notify_auditor_new_message(thread_id, user_chat_id or 0, user_message, 'usuario')
+
+    # Análise comercial em background (não bloqueia a resposta): detecta oportunidades de negócio
+    agendar_analise(thread_id)
 
     # Broadcast para dashboards se for primeira mensagem da conversa
     if is_first_message:
@@ -294,6 +298,9 @@ async def chat_stream(request: ChatRequest):
 
     # Notifica o auditor assim que a mensagem chega (antes da IA pensar)
     notify_auditor_new_message(thread_id, user_chat_id or 0, user_message, 'usuario')
+
+    # Análise comercial em background (não bloqueia a resposta): detecta oportunidades de negócio
+    agendar_analise(thread_id)
 
     # Broadcast para dashboards se for primeira mensagem da conversa
     if is_first_message:

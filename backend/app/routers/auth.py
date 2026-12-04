@@ -25,5 +25,6 @@ async def login(request: LoginRequest):
             "nickname": auditor["nickname"],
             "icon_svg": auditor["icon_svg"],
             "email": auditor["email"],
+            "perfil": auditor.get("perfil") or "suporte",
         }
     }

@@ -262,7 +262,36 @@ def ensure_tables():
                     modification     TIMESTAMP    NOT NULL DEFAULT NOW()
                 );
                 """)
-        print("[DB] Tabelas agent, user, auditor, chat, thread, chat_thread e notebooklm_profile verificadas/criadas com sucesso.")
+
+                # Migration: perfil do auditor (suporte | comercial | admin) — controla o menu Comercial
+                cur.execute("""
+                DO $$ BEGIN
+                    ALTER TABLE auditor ADD COLUMN perfil VARCHAR(20) NOT NULL DEFAULT 'suporte';
+                EXCEPTION
+                    WHEN duplicate_column THEN NULL;
+                END $$;
+                """)
+
+                # 8. Tabela oportunidade (oportunidades comerciais detectadas pela IA nos chats)
+                cur.execute("""
+                CREATE TABLE IF NOT EXISTS oportunidade (
+                    id           SERIAL       PRIMARY KEY,
+                    thread_id    VARCHAR(36)  NOT NULL REFERENCES thread(id) ON DELETE CASCADE,
+                    produto_id   VARCHAR(100) NOT NULL,
+                    produto_nome VARCHAR(255),
+                    produto_url  TEXT,
+                    motivo       TEXT,
+                    trecho       TEXT,
+                    confianca    REAL,
+                    status       VARCHAR(20)  NOT NULL DEFAULT 'nova',
+                    auditor_id   INTEGER      REFERENCES auditor(id) ON DELETE SET NULL,
+                    created_at   TIMESTAMP    NOT NULL DEFAULT NOW(),
+                    updated_at   TIMESTAMP    NOT NULL DEFAULT NOW(),
+                    UNIQUE (thread_id, produto_id)
+                );
+                """)
+                cur.execute("CREATE INDEX IF NOT EXISTS oportunidade_status_idx ON oportunidade (status, created_at DESC);")
+        print("[DB] Tabelas agent, user, auditor, chat, thread, chat_thread, notebooklm_profile e oportunidade verificadas/criadas com sucesso.")
     except Exception as e:
         print("[DB] Erro ao criar tabelas:", e)
     finally:
