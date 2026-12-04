@@ -23,6 +23,7 @@ from typing import Any, Optional
 from ..core.config import PROJECT_ROOT
 from ..core.utils import run_in_thread
 from ..repositories import oportunidades as repo
+from ..repositories import portfolio as portfolio_repo
 from .realtime import broadcast_admin_event
 from .rota_dados import ROTEADOR_LLM_MODEL, roteador_client
 
@@ -37,49 +38,82 @@ PORTFOLIO_MD_PATH           = Path(os.environ.get("PORTFOLIO_MD_PATH", PROJECT_R
 ROTULOS = {"usuario": "CLIENTE", "agente": "ASSISTENTE IA", "auditor": "ATENDENTE HUMANO"}
 
 # ---------------------------------------------------------------------------
-# Catálogo compacto extraído do portfólio em Markdown
+# Catálogo compacto do portfólio
+# Fonte principal: tabela portfolio_produto (atualizada pelo cron atualizar_portfolio.py).
+# Fallback: manuais/portfolio_produtos.md (tabela vazia ou banco indisponível).
 # ---------------------------------------------------------------------------
 
-_catalogo_cache: dict[str, Any] = {"mtime": None, "produtos": [], "texto": ""}
+PORTFOLIO_CHECK_SEG = 60  # de quanto em quanto tempo confere se o portfólio mudou no banco
+_catalogo_cache: dict[str, Any] = {"versao": None, "checado": 0.0, "produtos": [], "texto": ""}
 
 
-def carregar_catalogo() -> tuple[list[dict], str]:
-    """Lê o portfólio (recarrega se o arquivo mudar) e devolve (produtos, texto compacto para o prompt)."""
-    try:
-        mtime = PORTFOLIO_MD_PATH.stat().st_mtime
-    except OSError:
-        print(f"[OPORTUNIDADE] Portfólio não encontrado em {PORTFOLIO_MD_PATH}")
-        return [], ""
-    if _catalogo_cache["mtime"] == mtime:
-        return _catalogo_cache["produtos"], _catalogo_cache["texto"]
+def _resumir(pid: str, nome: str, url: str, conteudo_md: str) -> dict:
+    """Resumo de um produto para o prompt: descrição curta + títulos das seções (recursos)."""
+    titulos = [t.strip() for t in re.findall(r"^#{3,4} (.+)$", conteudo_md, flags=re.M)]
+    paragrafos = [p.strip() for p in re.split(r"\n\s*\n", conteudo_md)
+                  if p.strip() and not p.lstrip().startswith(("#", "-", "**"))]
+    resumo = " ".join(paragrafos[:2])[:400]
+    return {
+        "id": pid,
+        "nome": nome,
+        "url": url or "",
+        "descricao": f"{titulos[0] if titulos else nome}. {resumo}",
+        "recursos": [t for t in titulos[1:] if len(t) < 80][:8],
+    }
 
+
+def _produtos_do_banco() -> tuple[str, list[dict]]:
+    versao = portfolio_repo.versao()
+    if _catalogo_cache["versao"] == versao:
+        return versao, _catalogo_cache["produtos"]
+    rows = [r for r in portfolio_repo.listar_ativos() if r["tipo"] == "produto"]
+    return versao, [_resumir(r["produto_id"], r["nome"], r["url"], r["conteudo_md"]) for r in rows]
+
+
+def _produtos_do_md() -> tuple[str, list[dict]]:
+    mtime = PORTFOLIO_MD_PATH.stat().st_mtime
+    versao = f"md:{mtime}"
+    if _catalogo_cache["versao"] == versao:
+        return versao, _catalogo_cache["produtos"]
     md = PORTFOLIO_MD_PATH.read_text(encoding="utf-8")
     produtos = []
     for bloco in re.split(r"^## Produto: ", md, flags=re.M)[1:]:
-        nome = bloco.split("\n", 1)[0].strip()
         pid = re.search(r"\*\*ID:\*\* `([^`]+)`", bloco)
         url = re.search(r"\*\*URL:\*\* (\S+)", bloco)
-        if not pid:
-            continue
-        titulos = [t.strip() for t in re.findall(r"^#{3,4} (.+)$", bloco, flags=re.M)]
-        paragrafos = [p.strip() for p in re.split(r"\n\s*\n", bloco)
-                      if p.strip() and not p.lstrip().startswith(("#", "-", "**"))]
-        resumo = " ".join(paragrafos[:2])[:400]
-        produtos.append({
-            "id": pid.group(1),
-            "nome": nome,
-            "url": url.group(1) if url else "",
-            "descricao": f"{titulos[0] if titulos else nome}. {resumo}",
-            "recursos": [t for t in titulos[1:] if len(t) < 80][:8],
-        })
+        if pid:
+            produtos.append(_resumir(pid.group(1), bloco.split("\n", 1)[0].strip(), url.group(1) if url else "", bloco))
+    return versao, produtos
 
-    linhas = []
-    for p in produtos:
-        linhas.append(f"- id={p['id']} | {p['nome']} | {p['url']}\n  {p['descricao']}\n"
-                      f"  Recursos: {'; '.join(p['recursos'])}")
-    texto = "\n".join(linhas)
-    _catalogo_cache.update(mtime=mtime, produtos=produtos, texto=texto)
-    print(f"[OPORTUNIDADE] Portfólio carregado: {len(produtos)} produtos ({len(texto)} chars no prompt)")
+
+def carregar_catalogo() -> tuple[list[dict], str]:
+    """(produtos, texto compacto para o prompt). Síncrono (consulta o banco): chame via run_in_thread."""
+    agora = time.time()
+    if _catalogo_cache["produtos"] and agora - _catalogo_cache["checado"] < PORTFOLIO_CHECK_SEG:
+        return _catalogo_cache["produtos"], _catalogo_cache["texto"]
+    _catalogo_cache["checado"] = agora
+
+    versao, produtos = None, []
+    try:
+        versao, produtos = _produtos_do_banco()
+    except Exception as e:
+        print(f"[OPORTUNIDADE] Falha ao ler portfolio_produto ({e}); usando o Markdown")
+    if not produtos:
+        try:
+            versao, produtos = _produtos_do_md()
+        except OSError:
+            print(f"[OPORTUNIDADE] Portfólio vazio no banco e {PORTFOLIO_MD_PATH} não encontrado")
+            return _catalogo_cache["produtos"], _catalogo_cache["texto"]
+
+    if versao == _catalogo_cache["versao"]:
+        return _catalogo_cache["produtos"], _catalogo_cache["texto"]
+
+    texto = "\n".join(
+        f"- id={p['id']} | {p['nome']} | {p['url']}\n  {p['descricao']}\n  Recursos: {'; '.join(p['recursos'])}"
+        for p in produtos
+    )
+    _catalogo_cache.update(versao=versao, produtos=produtos, texto=texto)
+    origem = "Markdown" if str(versao).startswith("md:") else "banco"
+    print(f"[OPORTUNIDADE] Portfólio carregado do {origem}: {len(produtos)} produtos ({len(texto)} chars no prompt)")
     return produtos, texto
 
 
@@ -180,7 +214,7 @@ def _sem() -> asyncio.Semaphore:
 
 async def analisar_conversa(thread_id: str) -> list[dict]:
     """Analisa a conversa, grava as oportunidades novas e as transmite via SSE. Retorna as gravadas."""
-    produtos, catalogo = carregar_catalogo()
+    produtos, catalogo = await run_in_thread(carregar_catalogo)
     if not produtos:
         return []
     por_id = {p["id"]: p for p in produtos}

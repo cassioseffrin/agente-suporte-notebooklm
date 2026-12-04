@@ -62,6 +62,6 @@ async def analisar_agora(thread_id: str):
 
 @router.get("/comercial/portfolio", dependencies=[require_api_key])
 async def portfolio():
-    """Produtos do portfólio usados pela análise (nome, id e URL absoluta)."""
-    produtos, _ = carregar_catalogo()
+    """Produtos do portfólio usados pela análise (tabela portfolio_produto; fallback no Markdown)."""
+    produtos, _ = await run_in_thread(carregar_catalogo)
     return {"produtos": [{"id": p["id"], "nome": p["nome"], "url": p["url"]} for p in produtos]}

@@ -291,7 +291,11 @@ def ensure_tables():
                 );
                 """)
                 cur.execute("CREATE INDEX IF NOT EXISTS oportunidade_status_idx ON oportunidade (status, created_at DESC);")
-        print("[DB] Tabelas agent, user, auditor, chat, thread, chat_thread, notebooklm_profile e oportunidade verificadas/criadas com sucesso.")
+
+                # 9. Tabela portfolio_produto (preenchida pelo script atualizar_portfolio.py via cron)
+                from ..repositories.portfolio import DDL as PORTFOLIO_DDL  # import local: evita ciclo
+                cur.execute(PORTFOLIO_DDL)
+        print("[DB] Tabelas agent, user, auditor, chat, thread, chat_thread, notebooklm_profile, oportunidade e portfolio_produto verificadas/criadas com sucesso.")
     except Exception as e:
         print("[DB] Erro ao criar tabelas:", e)
     finally:
