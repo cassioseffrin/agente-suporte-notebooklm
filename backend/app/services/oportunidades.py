@@ -31,7 +31,8 @@ from .rota_dados import ROTEADOR_LLM_MODEL, roteador_client
 OPORTUNIDADE_ATIVA          = os.environ.get("OPORTUNIDADE_ATIVA", "true").lower() in ("1", "true", "sim", "yes")
 OPORTUNIDADE_INTERVALO_SEG  = float(os.environ.get("OPORTUNIDADE_INTERVALO_SEG", "30"))
 OPORTUNIDADE_HISTORICO      = int(os.environ.get("OPORTUNIDADE_HISTORICO", "10"))
-OPORTUNIDADE_CONFIANCA_MIN  = float(os.environ.get("OPORTUNIDADE_CONFIANCA_MIN", "0.6"))
+# Limiar aplicado à pontuação final = confiança do LLM × peso do tipo de sinal (SINAL_PESOS)
+OPORTUNIDADE_CONFIANCA_MIN  = float(os.environ.get("OPORTUNIDADE_CONFIANCA_MIN", "0.7"))
 OPORTUNIDADE_MAX_CONCORRENCIA = int(os.environ.get("OPORTUNIDADE_MAX_CONCORRENCIA", "2"))
 OPORTUNIDADE_LLM_MODEL      = os.environ.get("OPORTUNIDADE_LLM_MODEL", ROTEADOR_LLM_MODEL)
 PORTFOLIO_MD_PATH           = Path(os.environ.get("PORTFOLIO_MD_PATH", PROJECT_ROOT / "manuais" / "portfolio_produtos.md"))
@@ -166,27 +167,43 @@ def carregar_catalogo() -> tuple[list[dict], str]:
 # Prompt e tool calling
 # ---------------------------------------------------------------------------
 
+# Peso de cada tipo de sinal na pontuação final. O foco é a DOR do cliente: dúvida de uso e pergunta
+# informativa nunca viram oportunidade, por mais que o assunto toque em um produto do portfólio.
+SINAL_PESOS = {
+    "dor_relatada":           1.0,   # problema/prejuízo/limitação concreta no negócio do cliente
+    "interesse_compra":       1.0,   # quer contratar, preço, demonstração, nova filial/segmento
+    "pedido_recurso_ausente": 0.8,   # pede algo que o sistema dele NÃO faz e um produto do portfólio faz
+    "duvida_de_uso":          0.0,   # "como/onde faço X" — suporte
+    "pergunta_informativa":   0.0,   # "o sistema faz/emite X?", curiosidade, sem necessidade expressa
+}
+
 SYSTEM_PROMPT = """Você é um analista comercial da Arpa Sistemas (software de gestão para pequenas empresas).
-Você recebe o trecho final de uma conversa de SUPORTE entre um CLIENTE e o assistente de IA (às vezes um atendente humano)
-e o PORTFÓLIO de produtos da Arpa. Sua tarefa é identificar OPORTUNIDADES DE NEGÓCIO: momentos em que o cliente
-demonstra uma necessidade, dor, limitação ou interesse que um produto do portfólio resolve.
+Você lê o final de uma conversa de SUPORTE e decide se o CLIENTE expressou uma DOR ou necessidade que justifique
+um vendedor entrar em contato oferecendo um produto do PORTFÓLIO. Na dúvida, NÃO registre: um falso positivo
+faz o vendedor perder tempo e incomoda o cliente.
 
-Registre uma oportunidade somente quando houver sinal concreto na fala do CLIENTE, por exemplo:
-- pede ou pergunta por um recurso que é um produto/módulo adicional do portfólio;
-- relata um problema que um produto resolve (ex.: venda perdida quando a internet cai -> PDV Offline;
-  erro de digitação na maquininha -> Arpag/TEF; inadimplência -> Agenda de Cobrança; perda de dados -> Backup em Nuvem);
-- demonstra interesse em contratar, ampliar, preço, demonstração, novo segmento ou nova filial.
+Para cada possível oportunidade, classifique PRIMEIRO o `tipo_sinal` pela FALA DO CLIENTE (nunca pela resposta
+do assistente — o assistente citar um produto ou recurso NÃO é sinal):
+- dor_relatada: o cliente relata problema, prejuízo, retrabalho ou limitação no negócio dele.
+    "toda vez que a internet cai fico sem vender" -> PDV Offline
+    "o pessoal erra o valor na maquininha" -> TEF / Arpag
+    "tenho muito cliente devendo e não consigo cobrar" -> Agenda de Cobrança
+    "perdi os dados quando o computador queimou" -> Backup em Nuvem
+- interesse_compra: quer contratar, saber preço, ver demonstração, abrir filial, atender novo segmento.
+    "quanto custa o aplicativo para vendedor externo?" -> APP Smart
+- pedido_recurso_ausente: pede algo que o sistema dele claramente NÃO tem e que um produto adicional resolve.
+    "vocês têm algo para o garçom lançar pedido no celular?" -> Pratto Control
+- duvida_de_uso: pergunta COMO/ONDE fazer algo ou pede ajuda com uma tela/relatório/configuração. NÃO é oportunidade.
+    "como visualizo o boleto emitido", "onde incluo a tabela de preço", "preciso de um relatório de produtos com NCM"
+- pergunta_informativa: pergunta O QUE o sistema faz/emite/suporta, sem expressar necessidade. NÃO é oportunidade.
+    "quais documentos fiscais o sistema emite?", "o sistema faz CT-e?"
 
-NÃO registre:
-- dúvidas de uso de um recurso que o cliente claramente já possui;
-- saudações, agradecimentos, reclamações genéricas sem relação com um produto;
-- produtos que já estão na lista "JÁ REGISTRADAS";
-- NUNCA o produto que o cliente JÁ USA (o do agente que o atende, lista "CLIENTE JÁ USA"): se ele pede um recurso,
-  relatório ou ajuda desse produto, é suporte, não venda.
-
-Use apenas ids do portfólio. `confianca` vai de 0 a 1 (>= 0.8 só com sinal explícito).
-`trecho` deve ser uma citação curta e literal da fala do cliente. `motivo` explica em 1-2 frases, em português,
-para o vendedor, por que o produto atende o cliente.
+Regras:
+- Só registre itens dos tipos dor_relatada, interesse_compra ou pedido_recurso_ausente.
+- NUNCA sugira o produto que o cliente JÁ USA (lista "CLIENTE JÁ USA") nem os da lista "JÁ REGISTRADAS".
+- `trecho`: citação LITERAL e curta da fala do CLIENTE que prova a dor/interesse (copie as palavras dele).
+- `confianca` (0 a 1): quão claro é o sinal. 0.9+ só quando a dor/interesse é explícita; 0.5 se é uma suposição.
+- `motivo`: 1-2 frases, em português, dizendo ao vendedor qual a dor do cliente e como o produto resolve.
 Se não houver oportunidade, chame a ferramenta com a lista vazia. /no_think"""
 
 
@@ -204,12 +221,13 @@ def _tools(ids: list[str]) -> list[dict]:
                         "items": {
                             "type": "object",
                             "properties": {
+                                "tipo_sinal": {"type": "string", "enum": list(SINAL_PESOS)},
+                                "trecho":     {"type": "string"},
                                 "produto_id": {"type": "string", "enum": ids},
                                 "motivo":     {"type": "string"},
-                                "trecho":     {"type": "string"},
                                 "confianca":  {"type": "number"},
                             },
-                            "required": ["produto_id", "trecho", "motivo", "confianca"],
+                            "required": ["tipo_sinal", "trecho", "produto_id", "motivo", "confianca"],
                         },
                     },
                 },
@@ -236,6 +254,15 @@ def _parse(message) -> list[dict]:
         return []
     itens = data.get("oportunidades") if isinstance(data, dict) else None
     return [i for i in itens if isinstance(i, dict)] if isinstance(itens, list) else []
+
+
+def _trecho_do_cliente(trecho: str, fala_cliente: str) -> bool:
+    """O trecho citado precisa vir da fala do CLIENTE (≥ 60% das palavras), não da resposta da IA."""
+    palavras = [w for w in _normalizar(trecho).split() if len(w) > 2]
+    if not palavras:
+        return False
+    fala = set(_normalizar(fala_cliente).split())
+    return sum(w in fala for w in palavras) / len(palavras) >= 0.6
 
 
 def serializar(row: Optional[dict]) -> Optional[dict]:
@@ -297,23 +324,33 @@ async def analisar_conversa(thread_id: str) -> list[dict]:
             timeout=45,
         )
     candidatas = _parse(resp.choices[0].message)
+    fala_cliente = " ".join(m["message"] or "" for m in msgs if m["origem"] == "usuario")
 
     gravadas = []
     for c in candidatas:
         pid = str(c.get("produto_id") or "").strip()
+        sinal = str(c.get("tipo_sinal") or "").strip()
+        trecho = str(c.get("trecho") or "").strip()
         try:
             conf = max(0.0, min(1.0, float(c.get("confianca") or 0)))
         except (TypeError, ValueError):
             conf = 0.0
-        if pid in ja_usa:
-            print(f"[OPORTUNIDADE] Thread {thread_id}: descartada '{pid}' — cliente já usa (agente {agente_txt})")
-            continue
-        if pid not in por_id or pid in ja or conf < OPORTUNIDADE_CONFIANCA_MIN:
+        score = round(conf * SINAL_PESOS.get(sinal, 0.0), 2)
+        motivo_descarte = (
+            "cliente já usa" if pid in ja_usa else
+            "produto inválido ou já registrado" if pid not in por_id or pid in ja else
+            f"sinal '{sinal or '?'}' não é dor/interesse" if SINAL_PESOS.get(sinal, 0.0) == 0 else
+            "trecho não está na fala do cliente" if not _trecho_do_cliente(trecho, fala_cliente) else
+            f"pontuação {score} < {OPORTUNIDADE_CONFIANCA_MIN}" if score < OPORTUNIDADE_CONFIANCA_MIN else
+            None
+        )
+        if motivo_descarte:
+            print(f"[OPORTUNIDADE] Thread {thread_id}: descartada '{pid}' ({motivo_descarte}) trecho={trecho[:80]!r}")
             continue
         p = por_id[pid]
         row = await run_in_thread(
             repo.inserir, thread_id, pid, p["nome"], p["url"],
-            str(c.get("motivo") or "")[:1000], str(c.get("trecho") or "")[:500], conf,
+            str(c.get("motivo") or "")[:1000], trecho[:500], score, sinal,
         )
         if row:
             ja.add(pid)

@@ -290,6 +290,14 @@ def ensure_tables():
                     UNIQUE (thread_id, produto_id)
                 );
                 """)
+                # Migration: tipo de sinal que gerou a oportunidade (dor_relatada | interesse_compra | pedido_recurso_ausente)
+                cur.execute("""
+                DO $$ BEGIN
+                    ALTER TABLE oportunidade ADD COLUMN sinal VARCHAR(30);
+                EXCEPTION
+                    WHEN duplicate_column THEN NULL;
+                END $$;
+                """)
                 cur.execute("CREATE INDEX IF NOT EXISTS oportunidade_status_idx ON oportunidade (status, created_at DESC);")
 
                 # 9. Tabela portfolio_produto (preenchida pelo script atualizar_portfolio.py via cron)

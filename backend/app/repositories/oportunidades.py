@@ -5,7 +5,7 @@ from ..core.database import get_cursor
 STATUS_VALIDOS = ("nova", "em_atendimento", "convertida", "descartada")
 
 _SELECT = """
-    SELECT o.id, o.thread_id, o.produto_id, o.produto_nome, o.produto_url, o.motivo, o.trecho, o.confianca,
+    SELECT o.id, o.thread_id, o.produto_id, o.produto_nome, o.produto_url, o.motivo, o.trecho, o.confianca, o.sinal,
            o.status, o.auditor_id, o.created_at, o.updated_at,
            t.subject,
            aud.name AS auditor_name, aud.nickname AS auditor_nickname,
@@ -60,15 +60,15 @@ def mensagens_recentes(thread_id: str, limite: int) -> list[dict]:
 
 
 def inserir(thread_id: str, produto_id: str, produto_nome: str, produto_url: str,
-            motivo: str, trecho: str, confianca: float):
+            motivo: str, trecho: str, confianca: float, sinal: str | None = None):
     """Registra a oportunidade; devolve a linha completa ou None se já existia para (thread, produto)."""
     with get_cursor() as cur:
         cur.execute("""
-            INSERT INTO oportunidade (thread_id, produto_id, produto_nome, produto_url, motivo, trecho, confianca)
-            VALUES (%s, %s, %s, %s, %s, %s, %s)
+            INSERT INTO oportunidade (thread_id, produto_id, produto_nome, produto_url, motivo, trecho, confianca, sinal)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
             ON CONFLICT (thread_id, produto_id) DO NOTHING
             RETURNING id;
-        """, (thread_id, produto_id, produto_nome, produto_url, motivo, trecho, confianca))
+        """, (thread_id, produto_id, produto_nome, produto_url, motivo, trecho, confianca, sinal))
         row = cur.fetchone()
     return obter(row[0]) if row else None
 
