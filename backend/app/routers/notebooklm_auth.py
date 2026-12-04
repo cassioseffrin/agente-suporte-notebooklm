@@ -414,6 +414,7 @@ async def auth_status_all():
                 "id": row["id"],
                 "name": row["name"],
                 "title": row["title"],
+                "logo_base64": row.get("logo_base64"),
             })
     except Exception as e:
         print(f"[authStatus/all] Erro ao buscar profiles: {e}")

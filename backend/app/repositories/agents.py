@@ -178,7 +178,7 @@ def list_active_agents_with_profile() -> list[dict]:
     with get_cursor(dict_rows=True) as cur:
         cur.execute("""
             SELECT COALESCE(notebooklm_profile, 'default') as profile,
-                   id, name, title, active
+                   id, name, title, active, logo_base64
             FROM agent
             WHERE active = TRUE
             ORDER BY notebooklm_profile, sort_order ASC;
