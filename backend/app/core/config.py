@@ -40,7 +40,7 @@ SEGREDO_HASH_POR_SISTEMA = {
 }
 BITRIX_LOADER_URL      = os.environ.get(
     "BITRIX_LOADER_URL",
-    "https://cdn.bitrix24.com.br/b19913083/crm/site_button/loader_7_y7l8t9.js",
+    "https://cdn.bitrix24.com.br/b19913083/crm/site_button/loader_9_1c70kb.js",
 )
 
 # GPT-OSS via LiteLLM (DGX Spark)
