@@ -17,8 +17,9 @@ from .roteador import rotear
 
 # Mensagem padrão quando o NotebookLM não encontra informações nos manuais
 NOTEBOOKLM_EMPTY_RESPONSE = (
-    "Não foi possível encontrar essa informação nos manuais do sistema. "
-    "Sugerimos consultar o suporte técnico para obter assistência."
+    "Para que eu possa te ajudar corretamente, por favor, descreva sua dúvida com mais detalhes. "
+    "Informe qual operação, tela ou módulo do Sistema Control você deseja acessar ou utilizar "
+    "(ex: cadastro de produtos, emissão de nota, lançamento de compras, etc.)."
 )
 
 # Mensagem retornada quando o usuário envia mensagem enquanto outra ainda está sendo processada
