@@ -3,7 +3,7 @@
 from typing import Optional
 
 from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from ..core.security import require_api_key
 from ..core.utils import run_in_thread
@@ -16,6 +16,11 @@ router = APIRouter(tags=["comercial"])
 
 class OportunidadeStatusRequest(BaseModel):
     status: str
+    auditor_id: Optional[int] = None
+
+
+class OportunidadeNotasRequest(BaseModel):
+    notas: str = Field(default="", max_length=50_000)
     auditor_id: Optional[int] = None
 
 
@@ -43,6 +48,17 @@ async def atualizar_oportunidade(oportunidade_id: int, body: OportunidadeStatusR
     if body.status not in repo.STATUS_VALIDOS:
         raise HTTPException(status_code=400, detail=f"status inválido: {body.status}")
     row = await run_in_thread(repo.atualizar_status, oportunidade_id, body.status, body.auditor_id)
+    if not row:
+        raise HTTPException(status_code=404, detail="Oportunidade não encontrada.")
+    op = serializar(row)
+    broadcast_admin_event({"type": "opportunity_updated", "oportunidade": op})
+    return {"status": "ok", "oportunidade": op}
+
+
+@router.put("/comercial/oportunidades/{oportunidade_id}/notas", dependencies=[require_api_key])
+async def salvar_notas(oportunidade_id: int, body: OportunidadeNotasRequest):
+    """Salva as notas (Markdown) do vendedor e avisa os outros dashboards."""
+    row = await run_in_thread(repo.atualizar_notas, oportunidade_id, body.notas.strip(), body.auditor_id)
     if not row:
         raise HTTPException(status_code=404, detail="Oportunidade não encontrada.")
     op = serializar(row)

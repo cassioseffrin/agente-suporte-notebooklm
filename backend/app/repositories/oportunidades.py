@@ -7,13 +7,16 @@ STATUS_VALIDOS = ("nova", "em_atendimento", "convertida", "descartada")
 _SELECT = """
     SELECT o.id, o.thread_id, o.produto_id, o.produto_nome, o.produto_url, o.motivo, o.trecho, o.confianca, o.sinal,
            o.status, o.auditor_id, o.created_at, o.updated_at,
+           o.notas, o.notas_updated_at, o.notas_auditor_id,
            t.subject,
            aud.name AS auditor_name, aud.nickname AS auditor_nickname,
+           COALESCE(naud.nickname, naud.name) AS notas_auditor_name,
            u.name AS user_name, u.email AS user_email, u.company_data->>'razao_social' AS razao_social,
            ag.title AS agent_title
     FROM oportunidade o
     LEFT JOIN thread t    ON t.id = o.thread_id
     LEFT JOIN auditor aud ON aud.id = o.auditor_id
+    LEFT JOIN auditor naud ON naud.id = o.notas_auditor_id
     LEFT JOIN LATERAL (
         SELECT c.user_id, c.agent_id FROM chat c
         JOIN chat_thread ct ON ct.chat_id = c.id
@@ -88,8 +91,8 @@ def listar(status: str | None, search: str, limit: int, offset: int):
     if search.strip():
         like = f"%{search.strip()}%"
         conds.append("(o.produto_nome ILIKE %s OR o.motivo ILIKE %s OR o.thread_id ILIKE %s "
-                     "OR t.subject ILIKE %s OR u.name ILIKE %s OR u.email ILIKE %s)")
-        params += [like] * 6
+                     "OR t.subject ILIKE %s OR u.name ILIKE %s OR u.email ILIKE %s OR o.notas ILIKE %s)")
+        params += [like] * 7
     where = (" WHERE " + " AND ".join(conds)) if conds else ""
     with get_cursor(dict_rows=True) as cur:
         cur.execute(f"SELECT COUNT(*) AS n FROM ({_SELECT}{where}) q", params)
@@ -116,5 +119,20 @@ def atualizar_status(oportunidade_id: int, status: str, auditor_id: int | None):
              WHERE id = %s
          RETURNING id;
         """, (status, auditor_id, oportunidade_id))
+        row = cur.fetchone()
+    return obter(row[0]) if row else None
+
+
+def atualizar_notas(oportunidade_id: int, notas: str, auditor_id: int | None):
+    """Grava as notas (Markdown) do vendedor; texto vazio limpa as notas."""
+    with get_cursor() as cur:
+        cur.execute("""
+            UPDATE oportunidade
+               SET notas = NULLIF(%s, ''),
+                   notas_auditor_id = %s,
+                   notas_updated_at = NOW()
+             WHERE id = %s
+         RETURNING id;
+        """, (notas, auditor_id, oportunidade_id))
         row = cur.fetchone()
     return obter(row[0]) if row else None

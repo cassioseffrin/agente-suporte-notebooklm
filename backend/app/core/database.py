@@ -298,6 +298,13 @@ def ensure_tables():
                     WHEN duplicate_column THEN NULL;
                 END $$;
                 """)
+                # Migration: notas do vendedor (Markdown) sobre a oportunidade
+                cur.execute("""
+                ALTER TABLE oportunidade
+                    ADD COLUMN IF NOT EXISTS notas TEXT,
+                    ADD COLUMN IF NOT EXISTS notas_updated_at TIMESTAMP,
+                    ADD COLUMN IF NOT EXISTS notas_auditor_id INTEGER REFERENCES auditor(id) ON DELETE SET NULL;
+                """)
                 cur.execute("CREATE INDEX IF NOT EXISTS oportunidade_status_idx ON oportunidade (status, created_at DESC);")
 
                 # 9. Tabela portfolio_produto (preenchida pelo script atualizar_portfolio.py via cron)
